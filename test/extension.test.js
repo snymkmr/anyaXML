@@ -323,3 +323,17 @@ test('validates well-formed XML and reports malformed XML locations', () => {
   assert.ok(result.err.col > 0);
   assert.match(result.err.msg, /closing|close|tag/i);
 });
+
+test('"editor" indentation follows the file\'s editor options and leaves other settings unchanged', () => {
+  const { resolveIndentSetting } = extension;
+  assert.equal(resolveIndentSetting('editor', { insertSpaces: true, tabSize: 2 }), '2');
+  assert.equal(resolveIndentSetting('editor', { insertSpaces: true, tabSize: 4 }), '4');
+  assert.equal(resolveIndentSetting('editor', { insertSpaces: true, tabSize: 12 }), '8');
+  assert.equal(resolveIndentSetting('editor', { insertSpaces: true, tabSize: 'auto' }), '4');
+  assert.equal(resolveIndentSetting('editor', { insertSpaces: false, tabSize: 2 }), 'tab');
+  assert.equal(resolveIndentSetting('editor', undefined), 'tab');
+  assert.equal(resolveIndentSetting(undefined), 'tab');
+  assert.equal(resolveIndentSetting('tab', { insertSpaces: true, tabSize: 2 }), 'tab');
+  assert.equal(resolveIndentSetting('4', { insertSpaces: false, tabSize: 2 }), '4');
+  assert.equal(resolveIndentSetting('bogus'), 'tab');
+});

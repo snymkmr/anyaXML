@@ -6,7 +6,11 @@ param(
     [Alias("OneLine")]
     [switch]$Minify = $false,
     # Indentation used when formatting: "tab" (default) or a number of spaces.
-    [string]$Indent = "tab"
+    [string]$Indent = "tab",
+    # The input file is UTF-8 text (for example, text exported from an editor buffer),
+    # whatever encoding its XML declaration names. Formatting then decodes it as UTF-8
+    # instead of trusting the declaration, so non-ASCII text is not garbled.
+    [switch]$Utf8Input = $false
 )
 
 $script:LexicalMinifierSource = @"
@@ -349,7 +353,7 @@ function Test-XmlWellFormed {
     $settings.XmlResolver = $null
     $reader = $null
     try {
-        $reader = [System.Xml.XmlReader]::Create($FilePath, $settings)
+        $reader = New-InputXmlReader -FilePath $FilePath -Settings $settings
         while ($reader.Read()) { }
     }
     finally {
@@ -386,6 +390,22 @@ function Get-IndentChars {
     throw "Unsupported indent '$Value'. Use 'tab' or a number of spaces from 1 to 8."
 }
 
+# Opens an XmlReader over the input. With -Utf8Input the file is read through a UTF-8
+# TextReader, which makes the parser ignore the encoding named in the XML declaration.
+function New-InputXmlReader {
+    param(
+        [string]$FilePath,
+        [System.Xml.XmlReaderSettings]$Settings
+    )
+
+    if ($script:Utf8Input) {
+        $textReader = New-Object System.IO.StreamReader($FilePath, (New-Object System.Text.UTF8Encoding($false)), $true)
+        $Settings.CloseInput = $true
+        return [System.Xml.XmlReader]::Create($textReader, $Settings)
+    }
+    return [System.Xml.XmlReader]::Create($FilePath, $Settings)
+}
+
 function Test-FileHasXmlDeclaration {
     param([string]$FilePath)
 
@@ -394,7 +414,7 @@ function Test-FileHasXmlDeclaration {
     $settings.XmlResolver = $null
     $reader = $null
     try {
-        $reader = [System.Xml.XmlReader]::Create($FilePath, $settings)
+        $reader = New-InputXmlReader -FilePath $FilePath -Settings $settings
         return $reader.Read() -and $reader.NodeType -eq [System.Xml.XmlNodeType]::XmlDeclaration
     }
     finally {
@@ -428,7 +448,19 @@ function Format-XMLContent {
     $xml = New-Object System.Xml.XmlDocument
     # Loading the file directly lets the XML parser honor its BOM or declared
     # encoding instead of decoding bytes with PowerShell's default text encoding.
-    $xml.Load($inputFilePath)
+    # With -Utf8Input the input is decoded as UTF-8 regardless of its declaration.
+    if ($script:Utf8Input) {
+        $textReader = New-Object System.IO.StreamReader($inputFilePath, (New-Object System.Text.UTF8Encoding($false)), $true)
+        try {
+            $xml.Load($textReader)
+        }
+        finally {
+            $textReader.Dispose()
+        }
+    }
+    else {
+        $xml.Load($inputFilePath)
+    }
 
     $settings = New-Object System.Xml.XmlWriterSettings
     $settings.Indent = $true
@@ -481,7 +513,7 @@ function Format-XMLContentStreaming {
     $reader = $null
     $writer = $null
     try {
-        $reader = [System.Xml.XmlReader]::Create($inputFilePath, $readerSettings)
+        $reader = New-InputXmlReader -FilePath $inputFilePath -Settings $readerSettings
         $writer = [System.Xml.XmlWriter]::Create($outputFilePath, $writerSettings)
 
         if ($reader.Read()) {

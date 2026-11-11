@@ -2,7 +2,7 @@
   "name": "anyaxml",
   "displayName": "AnyaXML",
   "description": "Format, minify, validate, and preview XML as tables in VS Code.",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "publisher": "Sanyam",
   "repository": {
     "type": "git",
@@ -98,12 +98,14 @@
           "enum": [
             "tab",
             "2",
-            "4"
+            "4",
+            "editor"
           ],
           "enumDescriptions": [
             "Indent each level with one tab.",
             "Indent each level with 2 spaces.",
-            "Indent each level with 4 spaces."
+            "Indent each level with 4 spaces.",
+            "Use the file's editor indentation (Editor: Insert Spaces and Editor: Tab Size, including auto-detected values). Up to 8 spaces."
           ],
           "default": "tab",
           "description": "Indentation used by AnyaXML: Format XML Document."

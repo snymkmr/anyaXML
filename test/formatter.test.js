@@ -108,3 +108,33 @@ test('format keeps the input BOM and does not add a missing XML declaration', { 
     assert.equal(plain.output.toString('utf8'), '<r>\n\t<a />\n</r>');
   }
 });
+
+test('format with -Utf8Input decodes UTF-8 text as UTF-8 even when the declaration names another encoding', { skip }, async () => {
+  for (const encoding of ['ISO-8859-1', 'windows-1252', 'UTF-16']) {
+    const input = `<?xml version="1.0" encoding="${encoding}"?>\n<r><n>café ü 😀</n></r>`;
+    for (const mode of [[], ['-Streaming']]) {
+      const result = await runFormatter(input, '-Utf8Input', ...mode);
+      assert.equal(result.status, 0, `${encoding} ${mode.join(' ')}: ${result.stderr}`);
+      assert.equal(
+        result.output.toString('utf8'),
+        `<?xml version="1.0" encoding="${encoding}"?>\n<r>\n\t<n>café ü 😀</n>\n</r>`,
+        `${encoding} ${mode.join(' ')}`
+      );
+    }
+    const minified = await runFormatter(`<?xml version="1.0" encoding="${encoding}"?>\n<r>\n  <n>café</n>\n</r>`, '-Utf8Input', '-Minify');
+    assert.equal(minified.status, 0, `${encoding} minify: ${minified.stderr}`);
+    assert.equal(minified.output.toString('utf8'), `<?xml version="1.0" encoding="${encoding}"?><r><n>café</n></r>`);
+  }
+});
+
+test('format without -Utf8Input still honors the declared encoding of files on disk', { skip }, async () => {
+  const latin1 = Buffer.from('<?xml version="1.0" encoding="ISO-8859-1"?><r><n>café</n></r>', 'latin1');
+  const result = await runFormatter(latin1);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.output.toString('utf8'), /<n>café<\/n>/);
+});
+
+test('format with -Utf8Input still refuses malformed XML', { skip }, async () => {
+  const result = await runFormatter('<?xml version="1.0" encoding="ISO-8859-1"?><root><a></root>', '-Utf8Input');
+  assert.equal(result.status, 1);
+});

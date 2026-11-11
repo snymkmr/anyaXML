@@ -214,10 +214,10 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(statusBar);
   context.subscriptions.push(
     vscode.languages.registerDocumentFormattingEditProvider("xml", {
-      provideDocumentFormattingEdits: async (document) => {
+      provideDocumentFormattingEdits: async (document, options) => {
         try {
           const version = document.version;
-          const formatted = await formatXml(document.getText(), context);
+          const formatted = await formatXml(document.getText(), context, false, getIndentSetting(document, options));
           if (document.version !== version) {
             throw new Error("The XML document changed while formatting was running. Run Format Document again.");
           }
@@ -259,7 +259,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
               progress.report({ message: minify ? "Minifying XML…" : "Formatting XML…" });
               const outputPath = await getTransformOutputPath(resource.fsPath, minify);
-              await runPowerShell(context.asAbsolutePath("formatXML.ps1"), resource.fsPath, outputPath, minify);
+              await runPowerShell(context.asAbsolutePath("formatXML.ps1"), resource.fsPath, outputPath, minify, false, getIndentSetting(resource));
               const action = minify ? "Minified copy" : "Formatted copy";
               void vscode.window.showInformationMessage(`${action} saved to ${outputPath}`);
             });
@@ -292,7 +292,7 @@ export function activate(context: vscode.ExtensionContext): void {
         (candidate) => candidate.document.uri.toString() === document!.uri.toString()
       ) ?? await vscode.window.showTextDocument(document);
       const version = document.version;
-      const formatted = await formatXml(document.getText(), context, minify);
+      const formatted = await formatXml(document.getText(), context, minify, getIndentSetting(document, editor.options));
       if (document.version !== version) {
         throw new Error("The XML document changed while conversion was running. Run the command again.");
       }
@@ -656,7 +656,8 @@ export function validateXml(xml: string): ReturnType<typeof XMLValidator.validat
 async function formatXml(
   xml: string,
   context: vscode.ExtensionContext,
-  minify = false
+  minify = false,
+  indent = getIndentSetting()
 ): Promise<string> {
   const validation = validateXml(xml);
   if (validation !== true) {
@@ -672,7 +673,9 @@ async function formatXml(
 
   try {
     await fs.writeFile(inputPath, xml, "utf8");
-    await runPowerShell(scriptPath, inputPath, outputPath, minify);
+    // The temp file holds the editor's text as UTF-8, so tell the script to decode it as
+    // UTF-8 even when the XML declaration names another encoding (e.g. ISO-8859-1).
+    await runPowerShell(scriptPath, inputPath, outputPath, minify, true, indent);
     return (await fs.readFile(outputPath, "utf8")).replace(/^\uFEFF/, "");
   } finally {
     await fs.rm(temporaryDirectory, { recursive: true, force: true });
@@ -683,7 +686,9 @@ function runPowerShell(
   scriptPath: string,
   inputPath: string,
   outputPath: string,
-  minify = false
+  minify = false,
+  utf8Input = false,
+  indent = getIndentSetting()
 ): Promise<void> {
   const executable = getPowerShellExecutable();
   const args = [
@@ -702,7 +707,10 @@ function runPowerShell(
   if (minify) {
     args.push("-Minify");
   } else {
-    args.push("-Indent", getIndentSetting());
+    args.push("-Indent", indent);
+  }
+  if (utf8Input) {
+    args.push("-Utf8Input");
   }
 
   return new Promise((resolve, reject) => {
@@ -793,9 +801,36 @@ function getPowerShellExecutable(): string {
   return commonInstallPaths.find((candidate) => existsSync(candidate)) ?? "pwsh";
 }
 
-function getIndentSetting(): string {
-  const indent = vscode.workspace.getConfiguration("anyaxml").get<string>("indent", "tab");
-  return indent === "2" || indent === "4" ? indent : "tab";
+type EditorIndentOptions = { insertSpaces?: boolean | string; tabSize?: number | string };
+
+// Returns the formatter script's -Indent value: "tab" or a number of spaces (1-8).
+// `editorOptions` is the file's own { insertSpaces, tabSize } and is used only when
+// anyaxml.indent is "editor".
+export function resolveIndentSetting(indent: string | undefined, editorOptions?: EditorIndentOptions): string {
+  if (indent === "2" || indent === "4") {
+    return indent;
+  }
+  if (indent === "editor" && editorOptions?.insertSpaces === true) {
+    const tabSize = Number(editorOptions.tabSize);
+    return String(Number.isInteger(tabSize) && tabSize > 0 ? Math.min(tabSize, 8) : 4);
+  }
+  return "tab";
+}
+
+function getIndentSetting(
+  scope?: vscode.TextDocument | vscode.Uri,
+  editorOptions?: EditorIndentOptions
+): string {
+  const uri = scope instanceof vscode.Uri ? scope : scope?.uri;
+  const indent = vscode.workspace.getConfiguration("anyaxml", uri).get<string>("indent", "tab");
+  if (indent !== "editor" || editorOptions) {
+    return resolveIndentSetting(indent, editorOptions);
+  }
+  const editorConfig = vscode.workspace.getConfiguration("editor", scope ? { uri, languageId: "xml" } : undefined);
+  return resolveIndentSetting(indent, {
+    insertSpaces: editorConfig.get<boolean>("insertSpaces", true),
+    tabSize: editorConfig.get<number>("tabSize", 4)
+  });
 }
 
 function getPowerShellSpawnOptions(): { windowsHide: true; env: NodeJS.ProcessEnv } {
