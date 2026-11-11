@@ -18,7 +18,14 @@ try {
   Module._load = originalLoad;
 }
 
-const { buildXmlTablePreview, buildXmlTablePreviewFromFile, validateXml, getFilteredXmlTableRows } = extension;
+const {
+  buildXmlTablePreview,
+  buildXmlTablePreviewFromFile,
+  validateXml,
+  getFilteredXmlTableRows,
+  parseProgressLine,
+  createStepProgressReporter
+} = extension;
 
 test('supports case-insensitive exact-value filtering', () => {
   const preview = {
@@ -336,4 +343,33 @@ test('"editor" indentation follows the file\'s editor options and leaves other s
   assert.equal(resolveIndentSetting('tab', { insertSpaces: true, tabSize: 2 }), 'tab');
   assert.equal(resolveIndentSetting('4', { insertSpaces: false, tabSize: 2 }), '4');
   assert.equal(resolveIndentSetting('bogus'), 'tab');
+});
+
+test('parses progress lines printed by the PowerShell scripts', () => {
+  assert.deepEqual(parseProgressLine('ANYXML_PROGRESS\tformat\t42'), { phase: 'format', percent: 42 });
+  assert.deepEqual(parseProgressLine('ANYXML_PROGRESS\tvalidate\t100\r'), { phase: 'validate', percent: 100 });
+  assert.equal(parseProgressLine('Formatting XML...'), undefined);
+  assert.equal(parseProgressLine('ANYXML_VALID'), undefined);
+});
+
+test('combines multi-pass progress into one bar that only moves forward', () => {
+  const reports = [];
+  const onProgress = createStepProgressReporter(['validate', 'format'], (value) => reports.push(value));
+
+  onProgress('validate', 0);
+  onProgress('validate', 50);
+  onProgress('validate', 100);
+  onProgress('format', 0);
+  onProgress('format', 50);
+  onProgress('unknown', 90);
+  onProgress('validate', 20);
+  onProgress('format', 100);
+
+  const total = reports.reduce((sum, report) => sum + report.increment, 0);
+  assert.equal(total, 100);
+  assert.ok(reports.every((report) => report.increment >= 0));
+  assert.equal(reports[1].message, 'Validating XML… 50%');
+  assert.equal(reports[1].increment, 25);
+  assert.equal(reports.at(-1).message, 'Formatting XML… 100%');
+  assert.equal(reports.length, 6);
 });

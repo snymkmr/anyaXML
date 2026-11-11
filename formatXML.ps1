@@ -10,7 +10,10 @@ param(
     # The input file is UTF-8 text (for example, text exported from an editor buffer),
     # whatever encoding its XML declaration names. Formatting then decodes it as UTF-8
     # instead of trusting the declaration, so non-ASCII text is not garbled.
-    [switch]$Utf8Input = $false
+    [switch]$Utf8Input = $false,
+    # Print "ANYXML_PROGRESS<TAB>phase<TAB>percent" lines while reading the input, so a
+    # caller such as the VS Code extension can show a progress bar.
+    [switch]$Progress = $false
 )
 
 $script:LexicalMinifierSource = @"
@@ -31,6 +34,12 @@ namespace AnyaXml
     {
         public static void Minify(string inputPath, string outputPath)
         {
+            Minify(inputPath, outputPath, null);
+        }
+
+        // wrapInput, when given, wraps the input stream (used to report progress).
+        public static void Minify(string inputPath, string outputPath, Func<Stream, Stream> wrapInput)
+        {
             byte[] head = new byte[4];
             int headLength;
             using (FileStream probe = File.OpenRead(inputPath))
@@ -41,7 +50,8 @@ namespace AnyaXml
             int bomLength;
             Encoding encoding = DetectEncoding(head, headLength, out bomLength);
 
-            using (FileStream input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+            using (FileStream file = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+            using (Stream input = wrapInput != null ? wrapInput(file) : file)
             using (FileStream output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
             {
                 if (bomLength > 0)
@@ -345,6 +355,27 @@ namespace AnyaXml
 }
 "@
 
+function Initialize-Progress {
+    if (-not ('AnyaXml.ProgressStream' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'xmlProgress.cs')
+    }
+}
+
+# Opens the input file for reading. With -Progress and a phase name, reading it reports
+# progress for that phase.
+function Open-InputStream {
+    param(
+        [string]$FilePath,
+        [string]$Phase = ""
+    )
+
+    if ($script:Progress -and $Phase) {
+        Initialize-Progress
+        return [AnyaXml.ProgressStream]::OpenRead($FilePath, $Phase)
+    }
+    return New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 65536)
+}
+
 function Test-XmlWellFormed {
     param([string]$FilePath)
 
@@ -353,7 +384,7 @@ function Test-XmlWellFormed {
     $settings.XmlResolver = $null
     $reader = $null
     try {
-        $reader = New-InputXmlReader -FilePath $FilePath -Settings $settings
+        $reader = New-InputXmlReader -FilePath $FilePath -Settings $settings -Phase "check"
         while ($reader.Read()) { }
     }
     finally {
@@ -374,7 +405,15 @@ function Invoke-XMLMinify {
     if (-not ('AnyaXml.LexicalMinifier' -as [type])) {
         Add-Type -TypeDefinition $script:LexicalMinifierSource -Language CSharp
     }
-    [AnyaXml.LexicalMinifier]::Minify($inputFilePath, $outputFilePath)
+    $wrapInput = $null
+    if ($script:Progress) {
+        Initialize-Progress
+        $wrapInput = [System.Func[System.IO.Stream, System.IO.Stream]] {
+            param($stream)
+            New-Object AnyaXml.ProgressStream($stream, "minify")
+        }
+    }
+    [AnyaXml.LexicalMinifier]::Minify($inputFilePath, $outputFilePath, $wrapInput)
 }
 
 function Get-IndentChars {
@@ -392,16 +431,25 @@ function Get-IndentChars {
 
 # Opens an XmlReader over the input. With -Utf8Input the file is read through a UTF-8
 # TextReader, which makes the parser ignore the encoding named in the XML declaration.
+# With -Progress and a phase name, reading reports progress for that phase.
 function New-InputXmlReader {
     param(
         [string]$FilePath,
-        [System.Xml.XmlReaderSettings]$Settings
+        [System.Xml.XmlReaderSettings]$Settings,
+        [string]$Phase = ""
     )
 
     if ($script:Utf8Input) {
-        $textReader = New-Object System.IO.StreamReader($FilePath, (New-Object System.Text.UTF8Encoding($false)), $true)
+        $stream = Open-InputStream -FilePath $FilePath -Phase $Phase
+        $textReader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
         $Settings.CloseInput = $true
         return [System.Xml.XmlReader]::Create($textReader, $Settings)
+    }
+    if ($script:Progress -and $Phase) {
+        $stream = Open-InputStream -FilePath $FilePath -Phase $Phase
+        $Settings.CloseInput = $true
+        $baseUri = (New-Object System.Uri([System.IO.Path]::GetFullPath($FilePath))).AbsoluteUri
+        return [System.Xml.XmlReader]::Create($stream, $Settings, $baseUri)
     }
     return [System.Xml.XmlReader]::Create($FilePath, $Settings)
 }
@@ -450,7 +498,8 @@ function Format-XMLContent {
     # encoding instead of decoding bytes with PowerShell's default text encoding.
     # With -Utf8Input the input is decoded as UTF-8 regardless of its declaration.
     if ($script:Utf8Input) {
-        $textReader = New-Object System.IO.StreamReader($inputFilePath, (New-Object System.Text.UTF8Encoding($false)), $true)
+        $stream = Open-InputStream -FilePath $inputFilePath -Phase "format"
+        $textReader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
         try {
             $xml.Load($textReader)
         }
@@ -513,7 +562,7 @@ function Format-XMLContentStreaming {
     $reader = $null
     $writer = $null
     try {
-        $reader = New-InputXmlReader -FilePath $inputFilePath -Settings $readerSettings
+        $reader = New-InputXmlReader -FilePath $inputFilePath -Settings $readerSettings -Phase "format"
         $writer = [System.Xml.XmlWriter]::Create($outputFilePath, $writerSettings)
 
         if ($reader.Read()) {

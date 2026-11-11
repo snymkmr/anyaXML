@@ -25,7 +25,7 @@ async function runFormatter(input, ...args) {
     if (result.status !== 0) {
       return { status: result.status, stderr: result.stderr };
     }
-    return { status: 0, output: await readFile(outputPath) };
+    return { status: 0, output: await readFile(outputPath), stdout: result.stdout };
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -137,4 +137,66 @@ test('format without -Utf8Input still honors the declared encoding of files on d
 test('format with -Utf8Input still refuses malformed XML', { skip }, async () => {
   const result = await runFormatter('<?xml version="1.0" encoding="ISO-8859-1"?><root><a></root>', '-Utf8Input');
   assert.equal(result.status, 1);
+});
+
+function progressLines(stdout) {
+  return stdout.split(/\r?\n/)
+    .filter((line) => line.startsWith('ANYXML_PROGRESS\t'))
+    .map((line) => {
+      const [, phase, percent] = line.split('\t');
+      return { phase, percent: Number(percent) };
+    });
+}
+
+test('-Progress reports each pass up to 100% without changing the output', { skip }, async () => {
+  const records = Array.from({ length: 2000 }, (_, i) => `<rec id="${i}"><v>café ${i}</v></rec>`).join('');
+  const input = `<?xml version="1.0"?>\n<root xml:space="default">${records}</root>`;
+  const cases = [
+    { args: [], phases: [] },
+    { args: ['-Streaming'], phases: ['format'] },
+    { args: ['-Utf8Input'], phases: ['format'] },
+    { args: ['-Utf8Input', '-Streaming'], phases: ['format'] },
+    { args: ['-Minify'], phases: ['check', 'minify'] }
+  ];
+  for (const { args, phases } of cases) {
+    const plain = await runFormatter(input, ...args);
+    const withProgress = await runFormatter(input, ...args, '-Progress');
+    assert.equal(withProgress.status, 0, `${args.join(' ')}: ${withProgress.stderr}`);
+    assert.deepEqual(withProgress.output, plain.output, args.join(' '));
+    assert.equal(progressLines(plain.stdout).length, 0, `${args.join(' ')} without -Progress`);
+
+    const lines = progressLines(withProgress.stdout);
+    assert.deepEqual([...new Set(lines.map((line) => line.phase))], phases, args.join(' '));
+    for (const phase of phases) {
+      const percents = lines.filter((line) => line.phase === phase).map((line) => line.percent);
+      assert.equal(percents[0], 0, `${args.join(' ')} ${phase} starts at 0`);
+      assert.equal(percents.at(-1), 100, `${args.join(' ')} ${phase} ends at 100`);
+      assert.deepEqual(percents, [...percents].sort((a, b) => a - b), `${args.join(' ')} ${phase} only increases`);
+    }
+  }
+});
+
+test('validateXML.ps1 -Progress reports validation progress and still finds errors', { skip }, async () => {
+  const validatorPath = path.join(__dirname, '..', 'validateXML.ps1');
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'anyaxml-validator-'));
+  try {
+    const run = async (xml) => {
+      const inputPath = path.join(directory, 'input.xml');
+      await writeFile(inputPath, xml);
+      return spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-File', validatorPath, '-InputFile', inputPath, '-Progress'], { encoding: 'utf8' });
+    };
+
+    const valid = await run('<r><a>1</a></r>');
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.match(valid.stdout, /ANYXML_VALID/);
+    const percents = progressLines(valid.stdout).map((line) => line.percent);
+    assert.equal(percents[0], 0);
+    assert.equal(percents.at(-1), 100);
+
+    const invalid = await run('<r>\n<a></r>');
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stdout, /ANYXML_ERROR\t2\t/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

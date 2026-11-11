@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -14,6 +14,62 @@ import { parser as createSaxParser } from "sax";
 
 const diagnosticCollectionName = "anyaxml";
 const maximumSynchronizedFileSize = 50 * 1024 * 1024;
+// Formatting an open document this large shows a progress notification.
+const minimumProgressDocumentSize = 10 * 1024 * 1024;
+
+type ProgressPhase = "validate" | "check" | "format" | "minify";
+
+const progressPhaseLabels: Record<ProgressPhase, string> = {
+  validate: "Validating XML",
+  check: "Checking XML",
+  format: "Formatting XML",
+  minify: "Minifying XML"
+};
+
+interface PowerShellRunOptions {
+  /** Called with each progress line the script prints (requires the script's -Progress switch). */
+  onProgress?: (phase: string, percent: number) => void;
+  /** Stops the script when cancellation is requested. */
+  token?: vscode.CancellationToken;
+}
+
+class XmlOperationCancelledError extends Error {
+  constructor() {
+    super("The XML operation was cancelled.");
+  }
+}
+
+/** Parses an "ANYXML_PROGRESS<TAB>phase<TAB>percent" line printed by the PowerShell scripts. */
+export function parseProgressLine(line: string): { phase: string; percent: number } | undefined {
+  const match = /^ANYXML_PROGRESS\t([A-Za-z]+)\t(\d{1,3})\s*$/.exec(line);
+  if (!match) {
+    return undefined;
+  }
+  return { phase: match[1], percent: Math.min(100, Number(match[2])) };
+}
+
+/**
+ * Combines per-pass progress into one bar. Each pass gets an equal share of the bar, in
+ * the given order; the message names the current pass ("Validating XML… 62%").
+ */
+export function createStepProgressReporter(
+  phases: readonly ProgressPhase[],
+  report: (value: { message: string; increment: number }) => void
+): (phase: string, percent: number) => void {
+  let reported = 0;
+  let currentIndex = 0;
+  return (phase, percent) => {
+    const index = phases.indexOf(phase as ProgressPhase, currentIndex);
+    if (index < 0) {
+      return;
+    }
+    currentIndex = index;
+    const total = ((index + percent / 100) / phases.length) * 100;
+    const increment = Math.max(0, total - reported);
+    reported += increment;
+    report({ message: `${progressPhaseLabels[phases[index]]}… ${percent}%`, increment });
+  };
+}
 
 interface XmlTablePreview {
   columns: string[];
@@ -214,16 +270,18 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(statusBar);
   context.subscriptions.push(
     vscode.languages.registerDocumentFormattingEditProvider("xml", {
-      provideDocumentFormattingEdits: async (document, options) => {
+      provideDocumentFormattingEdits: async (document, options, token) => {
         try {
           const version = document.version;
-          const formatted = await formatXml(document.getText(), context, false, getIndentSetting(document, options));
+          const formatted = await formatXmlWithProgress(document, context, false, getIndentSetting(document, options), token);
           if (document.version !== version) {
             throw new Error("The XML document changed while formatting was running. Run Format Document again.");
           }
           return [replaceWholeDocument(document, formatted)];
         } catch (error) {
-          void vscode.window.showErrorMessage(errorMessage(error));
+          if (!(error instanceof XmlOperationCancelledError)) {
+            void vscode.window.showErrorMessage(errorMessage(error));
+          }
           return [];
         }
       }
@@ -241,13 +299,16 @@ export function activate(context: vscode.ExtensionContext): void {
           try {
             await vscode.window.withProgress({
               location: vscode.ProgressLocation.Notification,
-              title: `${minify ? "Minifying" : "Formatting"} ${path.basename(resource.fsPath)}`,
-              cancellable: false
-            }, async (progress) => {
-              progress.report({ message: "Validating XML…" });
+              title: "AnyaXML",
+              cancellable: true
+            }, async (progress, token) => {
+              const phases: ProgressPhase[] = minify ? ["validate", "check", "minify"] : ["validate", "format"];
+              const onProgress = createStepProgressReporter(phases, (value) => progress.report(value));
+              onProgress("validate", 0);
               const validation = await validateLargeXmlFile(
                 context.asAbsolutePath("validateXML.ps1"),
-                resource
+                resource,
+                { onProgress, token }
               );
               largeFileValidationState = validation;
               if (!validation.isValid) {
@@ -257,9 +318,16 @@ export function activate(context: vscode.ExtensionContext): void {
                 return;
               }
 
-              progress.report({ message: minify ? "Minifying XML…" : "Formatting XML…" });
               const outputPath = await getTransformOutputPath(resource.fsPath, minify);
-              await runPowerShell(context.asAbsolutePath("formatXML.ps1"), resource.fsPath, outputPath, minify, false, getIndentSetting(resource));
+              await runPowerShell(
+                context.asAbsolutePath("formatXML.ps1"),
+                resource.fsPath,
+                outputPath,
+                minify,
+                false,
+                getIndentSetting(resource),
+                { onProgress, token }
+              );
               const action = minify ? "Minified copy" : "Formatted copy";
               void vscode.window.showInformationMessage(`${action} saved to ${outputPath}`);
             });
@@ -270,6 +338,10 @@ export function activate(context: vscode.ExtensionContext): void {
           return;
         }
       } catch (error) {
+        if (error instanceof XmlOperationCancelledError) {
+          void vscode.window.showInformationMessage(`${minify ? "Minifying" : "Formatting"} ${path.basename(resource.fsPath)} was cancelled.`);
+          return;
+        }
         void vscode.window.showErrorMessage(errorMessage(error));
         return;
       }
@@ -292,7 +364,7 @@ export function activate(context: vscode.ExtensionContext): void {
         (candidate) => candidate.document.uri.toString() === document!.uri.toString()
       ) ?? await vscode.window.showTextDocument(document);
       const version = document.version;
-      const formatted = await formatXml(document.getText(), context, minify, getIndentSetting(document, editor.options));
+      const formatted = await formatXmlWithProgress(document, context, minify, getIndentSetting(document, editor.options));
       if (document.version !== version) {
         throw new Error("The XML document changed while conversion was running. Run the command again.");
       }
@@ -301,6 +373,9 @@ export function activate(context: vscode.ExtensionContext): void {
         throw new Error("VS Code could not apply the formatted XML edits.");
       }
     } catch (error) {
+      if (error instanceof XmlOperationCancelledError) {
+        return;
+      }
       void vscode.window.showErrorMessage(errorMessage(error));
     }
   };
@@ -426,7 +501,7 @@ export function activate(context: vscode.ExtensionContext): void {
           if (largeFilePath) {
             refreshed = await vscode.window.withProgress({
               location: vscode.ProgressLocation.Notification,
-              title: `Refreshing ${fileName} AnyaXML preview`,
+              title: "Refreshing AnyaXML preview",
               cancellable: false
             }, (progress) => {
               let reportedProgress = 0;
@@ -506,7 +581,7 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         const initialPreview = await vscode.window.withProgress({
           location: vscode.ProgressLocation.Notification,
-          title: `Reading ${fileName} for AnyaXML preview`,
+          title: "Reading XML for AnyaXML preview",
           cancellable: false
         }, (progress) => {
           let reportedProgress = 0;
@@ -543,12 +618,13 @@ export function activate(context: vscode.ExtensionContext): void {
           try {
             largeFileValidationState = await vscode.window.withProgress({
               location: vscode.ProgressLocation.Notification,
-              title: `Validating ${path.basename(resource.fsPath)}`,
-              cancellable: false
-            }, () => validateLargeXmlFile(
-              context.asAbsolutePath("validateXML.ps1"),
-              resource
-            ));
+              title: "AnyaXML",
+              cancellable: true
+            }, (progress, token) => {
+              const onProgress = createStepProgressReporter(["validate"], (value) => progress.report(value));
+              onProgress("validate", 0);
+              return validateLargeXmlFile(context.asAbsolutePath("validateXML.ps1"), resource, { onProgress, token });
+            });
           } finally {
             pendingLargeFileValidation = undefined;
             updateStatusBar();
@@ -564,6 +640,9 @@ export function activate(context: vscode.ExtensionContext): void {
       } catch (error) {
         pendingLargeFileValidation = undefined;
         updateStatusBar();
+        if (error instanceof XmlOperationCancelledError) {
+          return;
+        }
         void vscode.window.showErrorMessage(errorMessage(error));
         return;
       }
@@ -657,7 +736,8 @@ async function formatXml(
   xml: string,
   context: vscode.ExtensionContext,
   minify = false,
-  indent = getIndentSetting()
+  indent = getIndentSetting(),
+  options: PowerShellRunOptions = {}
 ): Promise<string> {
   const validation = validateXml(xml);
   if (validation !== true) {
@@ -675,7 +755,7 @@ async function formatXml(
     await fs.writeFile(inputPath, xml, "utf8");
     // The temp file holds the editor's text as UTF-8, so tell the script to decode it as
     // UTF-8 even when the XML declaration names another encoding (e.g. ISO-8859-1).
-    await runPowerShell(scriptPath, inputPath, outputPath, minify, true, indent);
+    await runPowerShell(scriptPath, inputPath, outputPath, minify, true, indent, options);
     return (await fs.readFile(outputPath, "utf8")).replace(/^\uFEFF/, "");
   } finally {
     await fs.rm(temporaryDirectory, { recursive: true, force: true });
@@ -688,7 +768,8 @@ function runPowerShell(
   outputPath: string,
   minify = false,
   utf8Input = false,
-  indent = getIndentSetting()
+  indent = getIndentSetting(),
+  options: PowerShellRunOptions = {}
 ): Promise<void> {
   const executable = getPowerShellExecutable();
   const args = [
@@ -712,17 +793,36 @@ function runPowerShell(
   if (utf8Input) {
     args.push("-Utf8Input");
   }
+  if (options.onProgress) {
+    args.push("-Progress");
+  }
 
   return new Promise((resolve, reject) => {
+    if (options.token?.isCancellationRequested) {
+      reject(new XmlOperationCancelledError());
+      return;
+    }
+
     let stderr = "";
     const child = spawn(executable, args, getPowerShellSpawnOptions());
+    const cancellation = watchCancellation(child, options.token);
 
+    readProgressLines(child, options.onProgress);
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
       stderr += chunk;
     });
-    child.once("error", (error) => reject(powerShellError(error)));
+    child.once("error", (error) => {
+      cancellation.dispose();
+      reject(powerShellError(error));
+    });
     child.once("close", (code) => {
+      cancellation.dispose();
+      if (cancellation.cancelled) {
+        // The script was killed, so it could not remove its partial output itself.
+        void removePartialOutput(outputPath).finally(() => reject(new XmlOperationCancelledError()));
+        return;
+      }
       if (code === 0) {
         resolve();
       } else {
@@ -731,7 +831,11 @@ function runPowerShell(
     });
   });
 }
-function validateLargeXmlFile(scriptPath: string, uri: vscode.Uri): Promise<LargeFileValidationState> {
+function validateLargeXmlFile(
+  scriptPath: string,
+  uri: vscode.Uri,
+  options: PowerShellRunOptions = {}
+): Promise<LargeFileValidationState> {
   const executable = getPowerShellExecutable();
   const args = [
     "-NoLogo",
@@ -744,22 +848,40 @@ function validateLargeXmlFile(scriptPath: string, uri: vscode.Uri): Promise<Larg
     "-InputFile",
     uri.fsPath
   ];
+  if (options.onProgress) {
+    args.push("-Progress");
+  }
 
   return new Promise((resolve, reject) => {
+    if (options.token?.isCancellationRequested) {
+      reject(new XmlOperationCancelledError());
+      return;
+    }
+
     let stdout = "";
     let stderr = "";
     const child = spawn(executable, args, getPowerShellSpawnOptions());
+    const cancellation = watchCancellation(child, options.token);
 
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
     });
+    readProgressLines(child, options.onProgress);
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
       stderr += chunk;
     });
-    child.once("error", (error) => reject(powerShellError(error)));
+    child.once("error", (error) => {
+      cancellation.dispose();
+      reject(powerShellError(error));
+    });
     child.once("close", (code) => {
+      cancellation.dispose();
+      if (cancellation.cancelled) {
+        reject(new XmlOperationCancelledError());
+        return;
+      }
       if (code === 0 && stdout.includes("ANYXML_VALID")) {
         resolve({ uri, isValid: true });
         return;
@@ -778,6 +900,96 @@ function validateLargeXmlFile(scriptPath: string, uri: vscode.Uri): Promise<Larg
       }
 
       reject(new Error(stderr.trim() || stdout.trim() || `PowerShell validator exited with code ${code ?? "unknown"}.`));
+    });
+  });
+}
+
+/** Feeds the progress lines a script prints on stdout to onProgress. */
+function readProgressLines(child: ChildProcess, onProgress?: (phase: string, percent: number) => void): void {
+  if (!onProgress || !child.stdout) {
+    return;
+  }
+  let buffered = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    buffered += chunk;
+    const lines = buffered.split(/\r?\n/);
+    buffered = lines.pop() ?? "";
+    for (const line of lines) {
+      const progress = parseProgressLine(line);
+      if (progress) {
+        onProgress(progress.phase, progress.percent);
+      }
+    }
+  });
+}
+
+/** Kills the child process when the token is cancelled. */
+function watchCancellation(
+  child: ChildProcess,
+  token?: vscode.CancellationToken
+): { readonly cancelled: boolean; dispose(): void } {
+  let cancelled = false;
+  const subscription = token?.onCancellationRequested(() => {
+    cancelled = true;
+    child.kill();
+  });
+  return {
+    get cancelled() {
+      return cancelled;
+    },
+    dispose: () => subscription?.dispose()
+  };
+}
+
+/** Removes the hidden ".<name>.<id>.tmp" file formatXML.ps1 writes before renaming it to outputPath. */
+async function removePartialOutput(outputPath: string): Promise<void> {
+  const directory = path.dirname(outputPath);
+  const prefix = `.${path.basename(outputPath)}.`;
+  try {
+    const entries = await fs.readdir(directory);
+    await Promise.all(
+      entries
+        .filter((entry) => entry.startsWith(prefix) && entry.endsWith(".tmp"))
+        .map((entry) => fs.rm(path.join(directory, entry), { force: true }))
+    );
+  } catch {
+    // Best effort: a leftover hidden temp file is harmless.
+  }
+}
+
+/**
+ * Runs an XML conversion of an open document, showing a cancellable progress notification
+ * when the document is large enough for the wait to be noticeable.
+ */
+async function formatXmlWithProgress(
+  document: vscode.TextDocument,
+  context: vscode.ExtensionContext,
+  minify: boolean,
+  indent: string,
+  token?: vscode.CancellationToken
+): Promise<string> {
+  const xml = document.getText();
+  if (Buffer.byteLength(xml, "utf8") < minimumProgressDocumentSize) {
+    return formatXml(xml, context, minify, indent, { token });
+  }
+
+  return vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification,
+    title: "AnyaXML",
+    cancellable: true
+  }, (progress, progressToken) => {
+    const phases: ProgressPhase[] = minify ? ["check", "minify"] : ["format"];
+    const onProgress = createStepProgressReporter(phases, (value) => progress.report(value));
+    onProgress(phases[0], 0);
+    const source = new vscode.CancellationTokenSource();
+    const subscriptions = [
+      progressToken.onCancellationRequested(() => source.cancel()),
+      token?.onCancellationRequested(() => source.cancel())
+    ];
+    return formatXml(xml, context, minify, indent, { onProgress, token: source.token }).finally(() => {
+      subscriptions.forEach((subscription) => subscription?.dispose());
+      source.dispose();
     });
   });
 }
