@@ -818,7 +818,8 @@ function runPowerShell(
     });
     child.once("close", (code) => {
       cancellation.dispose();
-      if (cancellation.cancelled) {
+      // A run that finished before the kill landed succeeded; keep its result.
+      if (cancellation.cancelled && code !== 0) {
         // The script was killed, so it could not remove its partial output itself.
         void removePartialOutput(outputPath).finally(() => reject(new XmlOperationCancelledError()));
         return;
@@ -878,7 +879,7 @@ function validateLargeXmlFile(
     });
     child.once("close", (code) => {
       cancellation.dispose();
-      if (cancellation.cancelled) {
+      if (cancellation.cancelled && code !== 0) {
         reject(new XmlOperationCancelledError());
         return;
       }
