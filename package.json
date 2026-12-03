@@ -2,7 +2,7 @@
   "name": "anyaxml",
   "displayName": "AnyaXML",
   "description": "Format, minify, validate, and preview XML as tables in VS Code.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "Sanyam",
   "repository": {
     "type": "git",
