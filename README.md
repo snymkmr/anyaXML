@@ -2,6 +2,8 @@
 
 Format and check XML documents in Visual Studio Code.
 
+![AnyaXML formatting, validating, and previewing XML as a table with Excel export](media/demo.gif)
+
 ## Requirements
 
 - **PowerShell** is required to format or minify XML documents of any size, and to validate files over 50 MiB. The extension looks for `pwsh` on macOS and Linux, or `powershell.exe` on Windows. If it is installed somewhere else, set `anyaxml.powershellExecutable` to its executable path in VS Code Settings.
